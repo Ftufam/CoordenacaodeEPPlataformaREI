@@ -1994,6 +1994,82 @@ function setSes(d){session=d;storageSet(sessionStorage,SES_KEY,JSON.stringify(d)
 function clearSes(){session=null;storageRemove(sessionStorage,SES_KEY);}
 
 /* =================== AUTH =================== */
+/* ===== CADASTRO DO ALUNO POR PERÍODO =====
+   Um mesmo aluno pode ter um cadastro por período (ex.: reprovado em 2026/1 e
+   recadastrado em 2026/2 com outro orientador). Estas funções garantem que o
+   aluno sempre use o cadastro do período vigente (ou o mais recente), para que
+   relatórios e notificações vão para o orientador correto. */
+function periodoNum(p){
+  const m=String(p||'').match(/(\d{4})\/(1F|2F|1|2)/);
+  if(!m)return 0;
+  return (parseInt(m[1])||0)*10+({'1':1,'1F':2,'2':3,'2F':4}[m[2]]||0);
+}
+function periodoDoAluno(a,turs){
+  const t=(turs||{})[a.turmaId]||{};
+  const ano=a.ano||t.ano||'',sem=a.semestre||t.semestre||'';
+  return(ano&&sem)?ano+'/'+sem+'º':'';
+}
+function normId(x){return String(x||'').trim().toLowerCase();}
+// Todos os cadastros da mesma pessoa (mesma matrícula ou mesmo e-mail)
+function cadastrosDoAluno(alus,ref){
+  const mat=normId(ref.matricula),em=normId(ref.email);
+  return Object.entries(alus||{}).filter(([_,a])=>
+    (mat&&normId(a.matricula)===mat)||(em&&normId(a.email)===em));
+}
+// Escolhe o cadastro do período vigente; se não houver, o mais recente
+function escolherCadastroAtual(lista,turs,cfg){
+  if(!lista.length)return null;
+  const pv=(cfg&&(cfg.periodoVigente||cfg.prazoSem))||'';
+  const pvN=periodoNum(pv);
+  const ord=[...lista].sort((x,y)=>{
+    const dx=periodoNum(periodoDoAluno(x[1],turs)),dy=periodoNum(periodoDoAluno(y[1],turs));
+    if(dx!==dy)return dy-dx;
+    return (y[1].criadoEm||0)-(x[1].criadoEm||0);
+  });
+  if(pvN){const vig=ord.find(([_,a])=>periodoNum(periodoDoAluno(a,turs))===pvN);if(vig)return vig;}
+  return ord[0];
+}
+
+// TRAVA CENTRAL: garante que o aluno esteja SEMPRE no cadastro do período vigente
+// quando ele tiver um. Chamada ao abrir o ambiente e antes de qualquer leitura/gravação.
+// Retorna true se pode prosseguir; false se precisou trocar de cadastro ou bloquear.
+async function garantirCadastroVigente(opts){
+  const silencioso=!!(opts&&opts.silencioso),escrita=!!(opts&&opts.escrita);
+  if(!session||session.role!=='alu')return true;
+  const[allA,allT,cfgS]=await Promise.all([db.ref('alunos').once('value'),db.ref('turmas').once('value'),db.ref('config').once('value')]);
+  const alus=allA.val()||{},turs=allT.val()||{},cfg=cfgS.val()||{};
+  const me=alus[session.id];
+  if(!me){alert('Seu cadastro não foi encontrado. Entre novamente ou procure a Coordenação.');logout();return false;}
+  const atual=escolherCadastroAtual(cadastrosDoAluno(alus,me),turs,cfg);
+  const pvN=periodoNum(cfg.periodoVigente||cfg.prazoSem||'');
+  if(atual&&atual[0]!==session.id){
+    // Havia cadastro do período vigente: troca imediatamente, sem tocar no período anterior
+    setSes({role:'alu',nome:atual[1].nome,id:atual[0],turmaId:atual[1].turmaId,mat:atual[1].matricula});
+    updateHdr();
+    const perAt=periodoNum(periodoDoAluno(atual[1],turs));
+    window._aluPerEnc=!!(pvN&&perAt&&perAt<pvN);
+    if(!silencioso){
+      alert('Você estava em um cadastro de período anterior. A plataforma abriu o seu cadastro do período vigente ('+periodoDoAluno(atual[1],turs)+').\nNenhuma alteração foi feita no período anterior. Repita a operação.');
+      loadAluView();
+    }
+    return silencioso;
+  }
+  // Sem cadastro no período vigente: o cadastro antigo fica somente leitura
+  const perMe=periodoNum(periodoDoAluno(me,turs));
+  window._aluPerEnc=!!(pvN&&perMe&&perMe<pvN);
+  if(escrita&&window._aluPerEnc){
+    alert('Seu cadastro é do período '+periodoDoAluno(me,turs)+', que já foi encerrado. Não é possível enviar ou salvar relatórios nele.\nSe você está matriculado(a) no período atual, procure a Coordenação.');
+    return false;
+  }
+  // O relatório aberto na tela precisa pertencer ao cadastro atual
+  const relId=v('ae-relid');
+  if(relId&&!silencioso){
+    const dono=(await db.ref('relatorios/'+relId+'/alunoId').once('value')).val();
+    if(dono&&dono!==session.id){alert('O relatório aberto não pertence ao seu cadastro do período vigente. A página será recarregada.');loadAluView();return false;}
+  }
+  return true;
+}
+
 async function login(){
   const id=v('l-id').trim(),pw=v('l-pw');
   if(!id||!pw){$('login-err').textContent='Preencha e-mail/matrícula e senha.';return;}
@@ -2004,7 +2080,17 @@ async function login(){
     const oris=(await db.ref('orientadores').once('value')).val()||{};
     for(const[uid,o] of Object.entries(oris)){if((o.email===id)&&o.senha===pw){setSes({role:'ori',nome:o.nome,id:uid});showApp();return;}}
     const alus=(await db.ref('alunos').once('value')).val()||{};
-    for(const[uid,a] of Object.entries(alus)){if((a.email===id||a.matricula===id)&&a.senha===pw){setSes({role:'alu',nome:a.nome,id:uid,turmaId:a.turmaId,mat:a.matricula});showApp();return;}}
+    // Antes: entrava no PRIMEIRO cadastro encontrado — que podia ser o de um semestre
+    // anterior (outro orientador). Agora: identifica a pessoa e entra sempre no cadastro
+    // do período vigente (ou no mais recente), aceitando a senha de qualquer cadastro dela.
+    const candidatos=Object.entries(alus).filter(([_,a])=>normId(a.email)===normId(id)||normId(a.matricula)===normId(id));
+    if(candidatos.some(([_,a])=>a.senha===pw)){
+      const base=candidatos.find(([_,a])=>a.senha===pw)[1];
+      const turs=(await db.ref('turmas').once('value')).val()||{};
+      const todos=cadastrosDoAluno(alus,base);
+      const[uid,a]=escolherCadastroAtual(todos,turs,cfg);
+      setSes({role:'alu',nome:a.nome,id:uid,turmaId:a.turmaId,mat:a.matricula});showApp();return;
+    }
     $('login-err').textContent='E-mail/matrícula ou senha incorretos.';
     $('btn-login').textContent='🔐 Entrar';
   }catch(e){$('login-err').textContent='Erro: '+e.message;$('btn-login').textContent='🔐 Entrar';}
@@ -2382,6 +2468,17 @@ async function salvarAluno(){
   if(!turmaId){
     const tRef=await db.ref('turmas').push({cod:turmaCod,ano,semestre:sem,criadoEm:Date.now()});
     turmaId=tRef.key;
+  }
+  // Aluno já cadastrado (ex.: reprovado em período anterior)? Avisa e evita duplicar no mesmo período.
+  const alusExist=(await db.ref('alunos').once('value')).val()||{};
+  const anteriores=cadastrosDoAluno(alusExist,{matricula:mat,email});
+  if(anteriores.length){
+    const novoPer=ano&&sem?ano+'/'+sem+'º':'';
+    if(anteriores.some(([_,a])=>periodoDoAluno(a,turs)===novoPer)){
+      alert('Esta matrícula/e-mail já está cadastrada no período '+novoPer+'. Edite o cadastro existente em vez de criar outro.');return;
+    }
+    const lista=anteriores.map(([_,a])=>'• '+(periodoDoAluno(a,turs)||'sem período')).join('\n');
+    if(!confirm('Este(a) aluno(a) já possui cadastro em:\n'+lista+'\n\nSerá criado um novo cadastro para '+novoPer+'. Ao entrar na plataforma, o(a) aluno(a) acessará automaticamente o cadastro do período vigente, e as notificações irão para o(a) orientador(a) deste novo cadastro. Continuar?'))return;
   }
   // Save ano/semestre directly on the aluno so it always appears in the right period
   const aluData={nome,matricula:mat,email,orientadorId:oriId,turmaId,senha,ano,semestre:sem,criadoEm:Date.now()};
@@ -2878,6 +2975,9 @@ async function loadPrazoBanner(elId){
 async function loadAluView(){
   if(!session)return;
   loadPrazoBanner('ae-prazo-banner');
+  // Trava: sempre abre o cadastro do período vigente (nunca o de período anterior)
+  try{await garantirCadastroVigente({silencioso:true});}
+  catch(e){console.warn('[REI] verificação de cadastro vigente falhou:',e);}
   const aSnap=await db.ref('alunos/'+session.id).once('value');
   const alu=aSnap.val()||{};
   // set suggested doc name
@@ -2885,7 +2985,14 @@ async function loadAluView(){
   const snap=await db.ref('relatorios').orderByChild('alunoId').equalTo(session.id).once('value');
   const rels=snap.val()||{};const es=Object.entries(rels);
   let relId,rel;
-  if(es.length>0){relId=es[0][0];rel=es[0][1];}
+  if(es.length>0){
+    relId=es[0][0];rel=es[0][1];
+    // Mantém o orientador do relatório igual ao orientador atual do cadastro do aluno
+    if(alu.orientadorId&&rel.orientadorId!==alu.orientadorId){
+      await db.ref('relatorios/'+relId).update({orientadorId:alu.orientadorId});
+      rel.orientadorId=alu.orientadorId;
+    }
+  }
   else{
     let oriId='';
     if(alu.orientadorId)oriId=alu.orientadorId;
@@ -2960,7 +3067,8 @@ function trocarArquivo(){
   limparArquivo();
 }
 
-function baixarArquivoEnviado(){
+async function baixarArquivoEnviado(){
+  if(!(await garantirCadastroVigente()))return;
   const relId=v('ae-relid');if(!relId)return;
   db.ref('relatorios/'+relId+'/arquivoB64').once('value').then(s=>{
     const b64=s.val();if(!b64){alert('Arquivo não encontrado.');return;}
@@ -2981,15 +3089,38 @@ function baixarModelo(){
   a.download=filename;a.click();
 }
 
+// Valida o envio e devolve o orientador correto (o do cadastro do aluno no período atual).
+// Retorna null (e avisa o aluno) quando o envio não deve acontecer.
+async function validarEnvioAluno(relId){
+  const[aS,rS,cS,tS]=await Promise.all([
+    db.ref('alunos/'+session.id).once('value'),db.ref('relatorios/'+relId).once('value'),
+    db.ref('config').once('value'),db.ref('turmas').once('value')]);
+  const alu=aS.val()||{},rel=rS.val()||{},cfg=cS.val()||{},turs=tS.val()||{};
+  if(rel.alunoId&&rel.alunoId!==session.id){alert('Este relatório não pertence ao seu cadastro atual. Saia e entre novamente na plataforma.');return null;}
+  const pvN=periodoNum(cfg.periodoVigente||cfg.prazoSem||'');
+  const perAlu=periodoDoAluno(alu,turs);
+  if(pvN&&periodoNum(perAlu)&&periodoNum(perAlu)<pvN){
+    alert('Seu cadastro é de um período já encerrado ('+perAlu+'). Não é possível enviar versões para esse período.\nSe você está matriculado(a) no período atual, saia e entre novamente; se o problema continuar, procure a Coordenação.');
+    return null;
+  }
+  let oriId=alu.orientadorId||'';
+  if(!oriId&&alu.turmaId)oriId=(turs[alu.turmaId]||{}).orientadorId||'';
+  if(!oriId){alert('Você ainda não tem orientador(a) designado(a). Procure a Coordenação.');return null;}
+  if(rel.orientadorId!==oriId)await db.ref('relatorios/'+relId).update({orientadorId:oriId});
+  return oriId;
+}
+
 async function enviarParcial(){
+  if(!(await garantirCadastroVigente({escrita:true})))return;
   const relId=v('ae-relid');if(!relId)return;
+  const oriOk=await validarEnvioAluno(relId);if(!oriOk)return;
   const snap=await db.ref('relatorios/'+relId).once('value');
   const rel=snap.val()||{};
   const file=$('ae-file-inp').files[0];
   const temArquivo=file||rel.arquivoNome;
   if(!temArquivo){alert('Selecione o arquivo do relatório antes de enviar.');return;}
   if(!confirm('Enviar versão parcial ao orientador? Ele receberá uma notificação para revisar.'))return;
-  await salvarRel();
+  await salvarRel({jaValidado:true});
   const snap2=await db.ref('relatorios/'+relId).once('value');
   const rel2=snap2.val()||{};
   const versoes=rel2.versoes||[];
@@ -2997,12 +3128,13 @@ async function enviarParcial(){
   await db.ref('relatorios/'+relId).update({status:'parcial',versoes,arquivoAlunoB64:rel2.arquivoB64||'',arquivoAlunoNome:rel2.arquivoNome||'',arquivoAlunoData:rel2.arquivoData||'',atualizadoEm:Date.now()});
   alert('Versão parcial enviada! Aguarde o retorno do orientador.');
   const alunoNome=(session&&session.nome)||'Um(a) aluno(a)';
-  notificarOrientadorEnvio(rel2.orientadorId,alunoNome,'uma versão parcial');
+  notificarOrientadorEnvio(oriOk,alunoNome,'uma versão parcial');
 }
 
 function updateAluStatus(rel){
   const s=rel.status||'rascunho';
-  const locked=s==='finalizado'||s==='aprovado'||s==='reprovado_freq'||s==='reprovado_nota';
+  const perEnc=!!window._aluPerEnc; // cadastro de período encerrado = somente leitura
+  const locked=perEnc||s==='finalizado'||s==='aprovado'||s==='reprovado_freq'||s==='reprovado_nota';
   const obs=$('ae-obs');if(obs)obs.disabled=locked;
   const finp=$('ae-file-inp');if(finp)finp.disabled=locked;
   // Show/hide buttons based on status
@@ -3028,7 +3160,11 @@ function updateAluStatus(rel){
   // Pulsing alert for student
   const alertEl=$('ae-alert');
   if(alertEl){
-    if(s==='correcao_parcial'){
+    if(perEnc){
+      alertEl.className='pulse-alert';
+      alertEl.style.background='#fde8e8';alertEl.style.borderColor='#8b1a1a';
+      alertEl.innerHTML='<span class="pulse-icon">🔒</span> <strong>Período encerrado</strong> — este cadastro é de um período anterior ao vigente e está disponível apenas para consulta. Em caso de dúvidas, procure a Coordenação.';
+    }else if(s==='correcao_parcial'){
       // Check if more than 7 days since orientador sent correction
       const ultimaOriVersao=(rel.versoes||[]).filter(v=>v.tipo==='orientador').slice(-1)[0];
       const tsCorrecao=ultimaOriVersao?.ts||rel.atualizadoEm||0;
@@ -3079,8 +3215,9 @@ function renderHistorico(versoes){
   '</tbody></table></div>';
 }
 
-async function salvarRel(){
-  const relId=v('ae-relid');if(!relId)return;
+async function salvarRel(opts){
+  if(!(opts&&opts.jaValidado)&&!(await garantirCadastroVigente({escrita:true})))return false;
+  const relId=v('ae-relid');if(!relId)return false;
   const btn=$('btn-ae-salvar');btn.innerHTML='<span class="spin"></span>';btn.disabled=true;
   try{
     const file=$('ae-file-inp').files[0];
@@ -3113,12 +3250,14 @@ async function salvarRel(){
 }
 
 async function finalizarRel(){
+  if(!(await garantirCadastroVigente({escrita:true})))return;
   const relId=v('ae-relid');if(!relId)return;
+  const oriOk=await validarEnvioAluno(relId);if(!oriOk)return;
   const snap=await db.ref('relatorios/'+relId).once('value');
   const rel=snap.val()||{};
   if(!rel.arquivoNome){alert('Envie o arquivo do relatório antes de finalizar.');return;}
   if(!confirm('Confirma o envio da VERSÃO FINAL ao orientador?\nO relatório ficará bloqueado para edição.'))return;
-  await salvarRel();
+  await salvarRel({jaValidado:true});
   const snap2=await db.ref('relatorios/'+relId).once('value');
   const rel2=snap2.val()||{};
   const versoes=rel2.versoes||[];
@@ -3126,7 +3265,7 @@ async function finalizarRel(){
   await db.ref('relatorios/'+relId).update({status:'finalizado',finalizadoEm:Date.now(),versoes});
   alert('Versão final enviada ao orientador!');
   const alunoNome=(session&&session.nome)||'Um(a) aluno(a)';
-  notificarOrientadorEnvio(rel2.orientadorId,alunoNome,'a versão final');
+  notificarOrientadorEnvio(oriOk,alunoNome,'a versão final');
 }
 
 function confirmarSemOri(){} // kept for compat
